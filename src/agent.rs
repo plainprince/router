@@ -15,12 +15,20 @@ use serde_json::{Map, Value, json};
 
 use crate::router::Router;
 use crate::router::RouterError;
+use crate::tooltext;
 use crate::web::WebError;
 
-/// How many times the model may call web tools before it has to answer.
-pub const MAX_TOOL_ROUNDS: usize = 2;
+/// A runaway guard, not a budget: the loop ends when the model answers, and a
+/// model that keeps looking things up is allowed to, because a lookup it did
+/// not get to run is exactly what breaks a research answer. Only a model that
+/// never stops asking ever reaches this, and it still gets one last tool-free
+/// turn to say what it has.
+pub const MAX_TOOL_ROUNDS: usize = 32;
 /// Tool results are pasted into the conversation, so keep each one small.
 const TOOL_CONTENT_CHARS: usize = 8_000;
+/// Shown when a model only ever writes tool calls, so the user gets a sentence
+/// instead of the call's markup.
+const NO_ANSWER: &str = "I couldn't finish that lookup. Try asking again.";
 
 const WEB_SEARCH: &str = "web_search";
 const WEB_FETCH: &str = "web_fetch";
@@ -139,26 +147,19 @@ pub async fn run(router: &Router, body: &Value) -> Result<AgentOutcome, RouterEr
     let mut conversation = messages;
 
     for round in 0..=MAX_TOOL_ROUNDS {
-        // The last round has no web tools, so the model has to answer.
+        // Tools stay on offer for as long as the model wants them. Only the
+        // runaway guard's last round answers without them.
         let round_tools: Vec<Value> = if round < MAX_TOOL_ROUNDS {
             tools.clone()
         } else {
             client_tools.clone()
         };
-        let mut request = body.clone();
-        let object = request
-            .as_object_mut()
-            .expect("checked by the caller: the body is an object");
-        object.insert("messages".to_owned(), Value::Array(conversation.clone()));
-        object.insert("stream".to_owned(), Value::Bool(false));
-        object.remove("stream_options");
-        object.remove("web");
-        if round_tools.is_empty() {
-            object.remove("tools");
-            object.remove("tool_choice");
-        } else {
-            object.insert("tools".to_owned(), Value::Array(round_tools));
-        }
+        let advertised: Vec<String> = round_tools
+            .iter()
+            .filter_map(|tool| tool.get("function")?.get("name")?.as_str())
+            .map(str::to_owned)
+            .collect();
+        let request = request_with(body, &conversation, &round_tools);
 
         let completion = match router.complete(&request).await {
             Ok(completion) => completion,
@@ -183,7 +184,37 @@ pub async fn run(router: &Router, body: &Value) -> Result<AgentOutcome, RouterEr
             Err(err) => return Err(err),
         };
         calls += 1;
-        let message = message_of(&completion);
+        let mut message = message_of(&completion);
+        // Not every provider turns a tool call into `tool_calls`. A model may
+        // print it in its content instead (GLM's XML, Qwen's JSON, Claude's
+        // `<invoke>`, …); recover those for the tools offered in this round,
+        // and for the web tools themselves even on the round that no longer
+        // offers them. Otherwise that markup would be returned as the answer.
+        if message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map_or(true, Vec::is_empty)
+        {
+            let known: Vec<&str> = advertised
+                .iter()
+                .map(String::as_str)
+                .chain(own.iter().copied())
+                .collect();
+            let recovered = message
+                .get("content")
+                .and_then(Value::as_str)
+                .and_then(|text| adopt_text_calls(&message, text, &known));
+            if let Some(recovered) = recovered {
+                tracing::info!(
+                    tool_calls = recovered
+                        .get("tool_calls")
+                        .and_then(|calls| calls.as_array())
+                        .map_or(0, Vec::len),
+                    "recovered tool calls written as text"
+                );
+                message = recovered;
+            }
+        }
 
         let tool_calls = message
             .get("tool_calls")
@@ -205,7 +236,7 @@ pub async fn run(router: &Router, body: &Value) -> Result<AgentOutcome, RouterEr
             .collect();
         // A harness's own tools (or a web tool the client declared itself) are
         // the client's to run: hand the message back untouched.
-        if owned.len() != tool_calls.len() || round == MAX_TOOL_ROUNDS {
+        if owned.len() != tool_calls.len() {
             return Ok(finish(completion, message, trace, calls, executed));
         }
 
@@ -230,6 +261,19 @@ pub async fn run(router: &Router, body: &Value) -> Result<AgentOutcome, RouterEr
                 "content": content,
             }));
         }
+
+        if round == MAX_TOOL_ROUNDS {
+            // A model that will not stop asking hit the runaway guard. That
+            // call just ran, so give it one final turn with no tools to put
+            // the result into prose; returning the message above would show
+            // the call's markup as the answer.
+            let request = request_with(body, &conversation, &[]);
+            let completion = router.complete(&request).await?;
+            calls += 1;
+            let message = without_text_calls(message_of(&completion), &own);
+            return Ok(finish(completion, message, trace, calls, executed));
+        }
+
         tracing::info!(
             tools = executed,
             provider = %completion.provider,
@@ -252,6 +296,81 @@ fn message_of(completion: &crate::router::Completion) -> Value {
         .cloned()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({"role": "assistant", "content": ""}))
+}
+
+/// The request for one round: this conversation, buffered, with exactly the
+/// tools of this round (or none).
+fn request_with(base: &Value, conversation: &[Value], tools: &[Value]) -> Value {
+    let mut request = base.clone();
+    let object = request
+        .as_object_mut()
+        .expect("checked by the caller: the body is an object");
+    object.insert("messages".to_owned(), Value::Array(conversation.to_vec()));
+    object.insert("stream".to_owned(), Value::Bool(false));
+    object.remove("stream_options");
+    object.remove("web");
+    if tools.is_empty() {
+        object.remove("tools");
+        object.remove("tool_choice");
+    } else {
+        object.insert("tools".to_owned(), Value::Array(tools.to_vec()));
+    }
+    request
+}
+
+/// A message with the tool calls it wrote as text removed from its content.
+/// Nothing can run them any more, so only the prose is kept; with no prose
+/// left, a plain sentence replaces them.
+fn without_text_calls(message: Value, known: &[&str]) -> Value {
+    let mut message = message;
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let content = match tooltext::extract(text, known) {
+        Some(extracted) => extracted.content,
+        None => text.to_owned(),
+    };
+    let content = if content.trim().is_empty() {
+        NO_ANSWER.to_owned()
+    } else {
+        content
+    };
+    if let Some(object) = message.as_object_mut() {
+        object.insert("content".to_owned(), Value::String(content));
+        object.remove("tool_calls");
+    }
+    message
+}
+
+/// Rewrites a message whose content holds tool calls as a normal OpenAI
+/// assistant message, with generated ids and arguments as JSON text.
+fn adopt_text_calls(message: &Value, text: &str, known: &[&str]) -> Option<Value> {
+    let extracted = tooltext::extract(text, known)?;
+    let calls: Vec<Value> = extracted
+        .calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| {
+            json!({
+                "id": format!("call_text_{index}"),
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": Value::Object(call.arguments.clone()).to_string(),
+                }
+            })
+        })
+        .collect();
+    let mut message = message.clone();
+    let object = message.as_object_mut()?;
+    if extracted.content.is_empty() {
+        object.insert("content".to_owned(), Value::Null);
+    } else {
+        object.insert("content".to_owned(), Value::String(extracted.content));
+    }
+    object.insert("tool_calls".to_owned(), Value::Array(calls));
+    Some(message)
 }
 
 /// Every attempt was refused as a bad request (typically "tools are not
@@ -306,9 +425,16 @@ async fn execute(router: &Router, call: &Value) -> (String, Option<ToolNote>) {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            // XML argument pairs are text, so `limit` may arrive quoted.
             let limit = arguments
                 .get("limit")
-                .and_then(Value::as_u64)
+                .and_then(|value| {
+                    value.as_u64().or_else(|| {
+                        value
+                            .as_str()
+                            .and_then(|text| text.trim().parse::<u64>().ok())
+                    })
+                })
                 .unwrap_or(0) as usize;
             match router.web_search(&query, limit).await {
                 Ok(outcome) => {
@@ -537,6 +663,234 @@ mod tests {
         assert_eq!(seen[0]["stream"], false);
     }
 
+    /// A model that prints its tool call instead of filling `tool_calls`.
+    async fn complete_xml(State(mock): State<Mock>, body: String) -> Response {
+        let value: Value = serde_json::from_str(&body).unwrap();
+        mock.seen.lock().unwrap().push(value.clone());
+        let answered = value["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "tool"));
+        let message = if answered {
+            json!({"role": "assistant", "content": "Axum routes with Router::new()."})
+        } else {
+            json!({
+                "role": "assistant",
+                "content": "Let me look that up.\n<tool_call>web_search<arg_key>query</arg_key><arg_value>axum routing</arg_value></tool_call>"
+            })
+        };
+        axum::Json(json!({
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]
+        }))
+        .into_response()
+    }
+
+    #[tokio::test]
+    async fn tool_calls_written_as_text_are_recovered() {
+        let mock = Mock::default();
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", post(complete_xml))
+            .route("/html/", get(search_page))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        let config = Config::parse(&format!(
+            "[providers]\nopenai,{base}/v1,mock,key:k\nduckduckgo,{base},ddg\n[models]\nmock/m\n"
+        ))
+        .unwrap();
+        let router = Router::new(
+            config,
+            Options {
+                attempt_timeout: Duration::from_secs(5),
+                model_timeout: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+
+        let outcome = run(
+            &router,
+            &json!({
+                "model": "auto",
+                "web": true,
+                "messages": [{"role": "user", "content": "how does axum route?"}],
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.calls, 2, "the recovered call was executed");
+        assert_eq!(outcome.tool_calls, 1);
+        assert_eq!(outcome.trace.searches[0].query, "axum routing");
+        assert_eq!(outcome.message["content"], "Axum routes with Router::new().");
+
+        let seen = mock.seen.lock().unwrap();
+        let messages = seen[1]["messages"].as_array().unwrap();
+        let assistant = messages
+            .iter()
+            .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+            .expect("the recovered call travels as tool_calls");
+        assert_eq!(assistant["tool_calls"][0]["function"]["name"], "web_search");
+        assert!(assistant["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Let me look that up."));
+        let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
+        assert!(tool["content"].as_str().unwrap().contains("https://example.com/axum"));
+    }
+
+    /// A model that writes its tool calls as text every round, three times in
+    /// a row, before it answers.
+    async fn complete_always_fetch(State(mock): State<Mock>, body: String) -> Response {
+        let value: Value = serde_json::from_str(&body).unwrap();
+        mock.seen.lock().unwrap().push(value.clone());
+        let results = value["messages"].as_array().map_or(0, |messages| {
+            messages.iter().filter(|m| m["role"] == "tool").count()
+        });
+        let message = if results >= 3 {
+            json!({
+                "role": "assistant",
+                "content": "The app directory holds routes, layouts and pages."
+            })
+        } else {
+            json!({
+                "role": "assistant",
+                "content": "<tool_call>web_fetch<arg_key>limit</arg_key><arg_value>5</arg_value><arg_key>url</arg_key><arg_value>https://nextjs.org/docs/app/getting-started/project-structure</arg_value></tool_call>"
+            })
+        };
+        axum::Json(json!({
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]
+        }))
+        .into_response()
+    }
+
+    async fn fetched_page() -> &'static str {
+        "Next.js project structure: the app directory holds routes, layouts and pages, \
+         while public holds static assets served from the root."
+    }
+
+    #[tokio::test]
+    async fn a_last_round_text_call_becomes_prose_not_markup() {
+        let mock = Mock::default();
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", post(complete_always_fetch))
+            .route("/{*rest}", get(fetched_page))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        let config = Config::parse(&format!(
+            "[providers]\nopenai,{base}/v1,mock,key:k\njina,{base},jina\n[models]\nmock/m\n"
+        ))
+        .unwrap();
+        let router = Router::new(
+            config,
+            Options {
+                attempt_timeout: Duration::from_secs(5),
+                model_timeout: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+
+        let outcome = run(
+            &router,
+            &json!({
+                "model": "auto",
+                "web": true,
+                "messages": [{"role": "user", "content": "what is in a next app?"}],
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Three lookups, each decided from the previous one's result.
+        assert_eq!(outcome.calls, 4);
+        assert_eq!(outcome.tool_calls, 3);
+        assert_eq!(outcome.trace.fetches.len(), 3);
+        let answer = outcome.message["content"].as_str().unwrap();
+        assert_eq!(answer, "The app directory holds routes, layouts and pages.");
+        assert!(!answer.contains("<tool_call>"));
+        assert!(outcome.message.get("tool_calls").is_none());
+
+        // Every round kept the tools on offer, so no call was cut off.
+        let seen = mock.seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .all(|request| request.get("tools").is_some())
+        );
+    }
+
+    /// A model that keeps searching until it has seen five results.
+    async fn complete_many_searches(State(mock): State<Mock>, body: String) -> Response {
+        let value: Value = serde_json::from_str(&body).unwrap();
+        mock.seen.lock().unwrap().push(value.clone());
+        let results = value["messages"].as_array().map_or(0, |messages| {
+            messages.iter().filter(|m| m["role"] == "tool").count()
+        });
+        let message = if results >= 5 {
+            json!({"role": "assistant", "content": "Five searches in, here is the answer."})
+        } else {
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": format!("call_{results}"),
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": "{\"query\":\"axum\"}"}
+                }]
+            })
+        };
+        axum::Json(json!({
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]
+        }))
+        .into_response()
+    }
+
+    #[tokio::test]
+    async fn the_model_may_keep_searching_until_it_has_enough() {
+        let mock = Mock::default();
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", post(complete_many_searches))
+            .route("/html/", get(search_page))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+        let config = Config::parse(&format!(
+            "[providers]\nopenai,{base}/v1,mock,key:k\nduckduckgo,{base},ddg\n[models]\nmock/m\n"
+        ))
+        .unwrap();
+        let router = Router::new(
+            config,
+            Options {
+                attempt_timeout: Duration::from_secs(5),
+                model_timeout: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+
+        let outcome = run(
+            &router,
+            &json!({
+                "model": "auto",
+                "web": true,
+                "messages": [{"role": "user", "content": "research axum"}],
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.tool_calls, 5, "five lookups, not a two-round cap");
+        assert_eq!(outcome.calls, 6);
+        assert_eq!(outcome.message["content"], "Five searches in, here is the answer.");
+        let seen = mock.seen.lock().unwrap();
+        assert!(seen.iter().all(|request| request.get("tools").is_some()));
+    }
+
     /// A provider that refuses requests carrying `tools`.
     async fn refuse_tools(body: String) -> Response {
         let value: Value = serde_json::from_str(&body).unwrap();
@@ -620,6 +974,24 @@ mod tests {
         assert_eq!(outcome.tool_calls, 0);
         assert!(outcome.message["tool_calls"].is_array());
         assert!(outcome.trace.is_empty());
+    }
+
+    #[test]
+    fn an_unrunnable_text_call_leaves_prose_or_a_sentence() {
+        let with_prose = json!({
+            "role": "assistant",
+            "content": "One more look.\n<tool_call>web_fetch<arg_key>url</arg_key><arg_value>https://x.dev</arg_value></tool_call>"
+        });
+        let message = without_text_calls(with_prose, &["web_fetch"]);
+        assert_eq!(message["content"], "One more look.");
+
+        let only_call = json!({
+            "role": "assistant",
+            "content": "<tool_call>web_fetch<arg_key>url</arg_key><arg_value>https://x.dev</arg_value></tool_call>"
+        });
+        let message = without_text_calls(only_call, &["web_fetch"]);
+        assert_eq!(message["content"], NO_ANSWER);
+        assert!(message.get("tool_calls").is_none());
     }
 
     #[test]

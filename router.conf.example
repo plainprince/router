@@ -14,7 +14,11 @@ anthropic,https://api.anthropic.com,anthropic,env:ANTHROPIC_API_KEY
 
 # Web tools (optional, keyless). These are never used for chat: they answer
 # POST /v1/web_search and POST /v1/web_fetch, and the `"web": true` requests
-# the app sends. Search providers are tried in order, so list a fallback.
+# the app sends. Search providers are tried in order, so list fallbacks:
+# Bing's RSS feed and Mwmbl's public API are the least likely to block, so
+# they come first and DuckDuckGo stays as another option.
+bing,https://www.bing.com,bing
+mwmbl,https://api.mwmbl.org,mwmbl
 duckduckgo,https://html.duckduckgo.com,ddg
 wikipedia,https://en.wikipedia.org,wikipedia
 # Jina Reader turns any URL into clean text: keyless at 20 rpm, 500 with a key.

@@ -8,6 +8,10 @@
 //! * `duckduckgo` — DuckDuckGo's no-JS HTML results page. No key, no quota;
 //!   it is the general-purpose option and occasionally shows a bot check,
 //!   which is why it fails over to the next provider instead of erroring.
+//! * `bing` — Bing's RSS feed (`?format=rss`). No key, rarely challenged, and
+//!   plain XML instead of a page that needs scraping.
+//! * `mwmbl` — Mwmbl's public JSON API. No key, independent index, no bot
+//!   checks, but a much smaller index than the big engines.
 //! * `wikipedia` — MediaWiki's search API. No key, stable and generous, and a
 //!   good fallback for factual lookups.
 //! * `jina-search` — `s.jina.ai` (needs a free key; text results).
@@ -225,6 +229,41 @@ impl Router {
                 let text = format_hits(query, &hits);
                 (hits, text)
             }
+            ApiKind::Bing => {
+                let url = format!(
+                    "{}/search?q={}&format=rss&mkt=en-US&setlang=en",
+                    provider.base_url.trim_end_matches('/'),
+                    encode(query)
+                );
+                let body = self
+                    .get_text(provider, &url, "application/rss+xml")
+                    .await?;
+                let hits = parse_bing_rss(&body, limit);
+                if hits.is_empty() {
+                    return Err(Skip::Other(format!(
+                        "no results were parsed ({} bytes)",
+                        body.len()
+                    )));
+                }
+                let text = format_hits(query, &hits);
+                (hits, text)
+            }
+            ApiKind::Mwmbl => {
+                let url = format!(
+                    "{}/api/v1/search/?s={}",
+                    provider.base_url.trim_end_matches('/'),
+                    encode(query)
+                );
+                let body = self
+                    .get_text(provider, &url, "application/json")
+                    .await?;
+                let hits = parse_mwmbl(&body, limit)?;
+                if hits.is_empty() {
+                    return Err(Skip::Other("no results".to_owned()));
+                }
+                let text = format_hits(query, &hits);
+                (hits, text)
+            }
             ApiKind::Wikipedia => {
                 let url = format!(
                     "{}/w/api.php?action=query&list=search&srsearch={}&format=json&utf8=1&srlimit={limit}",
@@ -430,6 +469,97 @@ fn parse_wikipedia(body: &str, base_url: &str, limit: usize) -> Result<Vec<Searc
                 .collect()
         })
         .unwrap_or_default())
+}
+
+/// Bing's RSS feed: `<item><title>…</title><link>…</link>
+/// <description>…</description></item>`, with entities escaped.
+fn parse_bing_rss(xml: &str, limit: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut rest = xml;
+
+    while hits.len() < limit {
+        let Some(start) = rest.find("<item>") else {
+            break;
+        };
+        let after = &rest[start + "<item>".len()..];
+        let Some(end) = after.find("</item>") else {
+            break;
+        };
+        let item = &after[..end];
+        rest = &after[end + "</item>".len()..];
+
+        let title = xml_field(item, "title").map(|t| clean(&t)).unwrap_or_default();
+        let url = xml_field(item, "link")
+            .map(|l| unescape(l.trim()))
+            .unwrap_or_default();
+        let snippet = xml_field(item, "description")
+            // Entities can hide tags (`&lt;b&gt;`), so decode before stripping.
+            .map(|d| shorten(&clean(&unescape(d)), SNIPPET_CHARS))
+            .unwrap_or_default();
+        if !title.is_empty() && url.starts_with("http") {
+            hits.push(SearchHit {
+                title,
+                url,
+                snippet,
+            });
+        }
+    }
+    hits
+}
+
+/// The text of the first `<name>…</name>` element, with a CDATA wrapper removed.
+fn xml_field<'a>(item: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let start = item.find(&open)? + open.len();
+    let end = item[start..].find(&close)? + start;
+    let raw = item[start..end].trim();
+    Some(
+        raw.strip_prefix("<![CDATA[")
+            .and_then(|text| text.strip_suffix("]]>"))
+            .unwrap_or(raw),
+    )
+}
+
+/// Mwmbl's JSON: an array of results whose `title` and `extract` are lists of
+/// `{value, is_bold}` segments.
+fn parse_mwmbl(body: &str, limit: usize) -> Result<Vec<SearchHit>, Skip> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| Skip::Other(format!("response was not JSON: {err}")))?;
+    let results = value
+        .as_array()
+        .ok_or_else(|| Skip::Other("response was not a list of results".to_owned()))?;
+    Ok(results
+        .iter()
+        .take(limit)
+        .filter_map(|result| {
+            let url = result.get("url")?.as_str()?.to_owned();
+            let title = segments(result.get("title"));
+            if title.is_empty() {
+                return None;
+            }
+            Some(SearchHit {
+                url,
+                snippet: shorten(&segments(result.get("extract")), SNIPPET_CHARS),
+                title,
+            })
+        })
+        .collect())
+}
+
+/// Flatten a Mwmbl text field, which is either a string or highlighted segments.
+fn segments(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.trim().to_owned(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("value").and_then(Value::as_str))
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
 }
 
 fn format_hits(query: &str, hits: &[SearchHit]) -> String {
@@ -718,6 +848,41 @@ mod tests {
         assert_eq!(encode("a b&c/d"), "a%20b%26c%2Fd");
         assert_eq!(decode("a%20b%26c%2Fd"), "a b&c/d");
         assert_eq!(decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn parses_bing_rss() {
+        let xml = r#"<?xml version="1.0"?><rss><channel>
+<item><title>Rust &amp; Axum</title><link>https://example.com/a?b=1&amp;c=2</link>
+<description>A snippet &lt;b&gt;with markup&lt;/b&gt;</description></item>
+<item><title>Second</title><link>https://example.com/second</link>
+<description><![CDATA[Plain CDATA text]]></description></item>
+</channel></rss>"#;
+        let hits = parse_bing_rss(xml, 5);
+        assert_eq!(hits.len(), 2, "{hits:#?}");
+        assert_eq!(hits[0].title, "Rust & Axum");
+        assert_eq!(hits[0].url, "https://example.com/a?b=1&c=2");
+        assert_eq!(hits[0].snippet, "A snippet with markup");
+        assert_eq!(hits[1].url, "https://example.com/second");
+        assert_eq!(hits[1].snippet, "Plain CDATA text");
+        assert_eq!(parse_bing_rss(xml, 1).len(), 1);
+    }
+
+    #[test]
+    fn parses_mwmbl_json() {
+        let body = r#"[
+            {"url":"https://example.com/a",
+             "title":[{"value":"Rust ","is_bold":false},{"value":"Axum","is_bold":true}],
+             "extract":[{"value":"A web framework","is_bold":false}]},
+            {"url":"https://example.com/no-title","title":[],"extract":[]},
+            {"url":"https://example.com/b","title":"Plain title","extract":"Plain text"}
+        ]"#;
+        let hits = parse_mwmbl(body, 5).ok().unwrap();
+        assert_eq!(hits.len(), 2, "{hits:#?}");
+        assert_eq!(hits[0].title, "Rust Axum");
+        assert_eq!(hits[0].snippet, "A web framework");
+        assert_eq!(hits[1].title, "Plain title");
+        assert!(parse_mwmbl("not json", 5).is_err());
     }
 
     #[test]

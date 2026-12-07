@@ -11,4 +11,5 @@ pub mod context;
 pub mod router;
 pub mod runtime;
 pub mod server;
+pub mod tooltext;
 pub mod web;

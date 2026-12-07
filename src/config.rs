@@ -56,6 +56,10 @@ pub enum ApiKind {
     Anthropic,
     /// DuckDuckGo's no-JS HTML results page (keyless).
     DuckDuckGo,
+    /// Bing's keyless RSS search feed (`?format=rss`).
+    Bing,
+    /// Mwmbl's public search API (keyless, independent index).
+    Mwmbl,
     /// MediaWiki search API, i.e. Wikipedia (keyless).
     Wikipedia,
     /// `r.jina.ai`: a URL as clean text (works without a key at 20 rpm).
@@ -70,6 +74,8 @@ impl ApiKind {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::DuckDuckGo => "duckduckgo",
+            Self::Bing => "bing",
+            Self::Mwmbl => "mwmbl",
             Self::Wikipedia => "wikipedia",
             Self::JinaReader => "jina",
             Self::JinaSearch => "jina-search",
@@ -79,7 +85,9 @@ impl ApiKind {
     pub fn role(self) -> Role {
         match self {
             Self::OpenAi | Self::Anthropic => Role::Chat,
-            Self::DuckDuckGo | Self::Wikipedia | Self::JinaSearch => Role::Search,
+            Self::DuckDuckGo | Self::Bing | Self::Mwmbl | Self::Wikipedia | Self::JinaSearch => {
+                Role::Search
+            }
             Self::JinaReader => Role::Fetch,
         }
     }
@@ -93,12 +101,14 @@ impl ApiKind {
             "openai" | "openai-compatible" | "oai" => Ok(Self::OpenAi),
             "anthropic" | "claude" => Ok(Self::Anthropic),
             "duckduckgo" | "ddg" | "ddg-html" => Ok(Self::DuckDuckGo),
+            "bing" | "bing-rss" | "msn" => Ok(Self::Bing),
+            "mwmbl" | "mwmbl-api" => Ok(Self::Mwmbl),
             "wikipedia" | "wiki" | "mediawiki" => Ok(Self::Wikipedia),
             "jina" | "jina-reader" | "reader" => Ok(Self::JinaReader),
             "jina-search" | "jina_search" | "jina-search-api" => Ok(Self::JinaSearch),
             other => bail!(
                 "unsupported api type `{other}` (supported: openai, anthropic, \
-                 duckduckgo, wikipedia, jina, jina-search)"
+                 duckduckgo, bing, mwmbl, wikipedia, jina, jina-search)"
             ),
         }
     }

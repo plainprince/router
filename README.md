@@ -33,16 +33,28 @@ errors, or returns a page with no parseable results is skipped immediately.
 
 | api type      | Role   | Key | Notes |
 | ------------- | ------ | --- | ----- |
+| `bing`        | search | none | Bing's RSS feed; plain XML, rarely blocked |
+| `mwmbl`       | search | none | Public JSON API, independent index, no bot checks |
 | `duckduckgo`  | search | none | No-JS HTML results; no quota, occasional bot check |
 | `wikipedia`   | search | none | MediaWiki search API; stable, factual |
 | `jina-search` | search | free | `s.jina.ai`, text results, ~1000 free searches |
 | `jina`        | fetch  | none | `r.jina.ai`, page → clean text, 20 rpm keyless |
 
+Bing, Mwmbl and DuckDuckGo are general web search; listing more than one means
+a block or rate limit on one engine just moves the query to the next:
+
+```ini
+bing,https://www.bing.com,bing
+mwmbl,https://api.mwmbl.org,mwmbl
+duckduckgo,https://html.duckduckgo.com,ddg
+wikipedia,https://en.wikipedia.org,wikipedia
+```
+
 With any of them configured, a chat request carrying `"web": true` runs a
 small agent loop: the router advertises `web_search`/`web_fetch`, executes the
 calls, feeds the results back as `tool` messages, and returns the final answer
-(up to two tool rounds). Tool calls the router does not own are handed back to
-the client untouched. The web sources used are returned as `"web"` in the JSON
+(for as many rounds as the model wants, with a high runaway guard). Tool calls
+the router does not own are handed back to the client untouched. The web sources used are returned as `"web"` in the JSON
 response and as a choice-less SSE chunk when streaming, so a UI can cite them.
 
 ```bash
